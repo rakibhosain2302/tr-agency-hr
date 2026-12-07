@@ -19,7 +19,7 @@ final class PayrollLock
         $to = Carbon::parse($to ?? $from)->toDateString();
 
         return PayrollItem::query()->where('employee_id', $employeeId)
-            ->whereHas('payroll', fn ($payroll) => $payroll->withoutGlobalScopes()->whereIn('status', [Payroll::APPROVED, Payroll::PAID])
+            ->whereHas('payroll', fn ($payroll) => $payroll->withoutGlobalScopes()->whereIn('status', Payroll::postedStatuses())
                 ->whereHas('period', fn ($period) => $period->whereDate('start_date', '<=', $to)->whereDate('end_date', '>=', $from)))
             ->exists();
     }

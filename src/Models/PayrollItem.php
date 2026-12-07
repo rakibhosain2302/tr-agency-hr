@@ -5,6 +5,7 @@ namespace Nit\AgraniHr\Models;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Nit\AgraniHr\Support\Money;
 
 /**
  * One employee's payslip in a payroll.
@@ -16,6 +17,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property string $gross
  * @property string $deductions
  * @property string $net
+ * @property string $paid_amount
  */
 class PayrollItem extends Model
 {
@@ -29,6 +31,7 @@ class PayrollItem extends Model
             'gross' => 'decimal:2',
             'deductions' => 'decimal:2',
             'net' => 'decimal:2',
+            'paid_amount' => 'decimal:2',
             'payable_days' => 'decimal:2',
             'unpaid_leave_days' => 'decimal:1',
             'absent_days' => 'decimal:1',
@@ -48,6 +51,17 @@ class PayrollItem extends Model
     public function employee(): BelongsTo
     {
         return $this->belongsTo(Employee::class, 'employee_id');
+    }
+
+    public function payments(): HasMany
+    {
+        return $this->hasMany(PayrollPayment::class, 'payroll_item_id')->orderBy('payment_date')->orderBy('id');
+    }
+
+    /** What is still owed of the net pay. */
+    public function due(): string
+    {
+        return Money::sub($this->net, $this->paid_amount ?? '0');
     }
 
     public function lines(): HasMany

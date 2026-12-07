@@ -65,7 +65,10 @@ class HrReportTest extends TestCase
         // Dhaka: 31,500 + 192.31 overtime − 2,000 PF − 1,016.13 absence − 1,000 advance; Chattogram: 10,000.
         $this->getJson('/api/nit/hr/reports/payroll?from=2026-07-01&to=2026-07-31', $headers)->assertOk()
             ->assertJsonPath('data.summary.gross', '41692.31')->assertJsonPath('data.summary.net', '37676.18')->assertJsonPath('data.summary.payrolls', 2)
-            ->assertJsonPath('data.sections.1.rows.0.code', 'basic')->assertJsonPath('data.sections.1.rows.0.amount', '30000.00');
+            ->assertJsonPath('data.sections.1.rows.0.code', 'basic')->assertJsonPath('data.sections.1.rows.0.amount', '30000.00')
+            // Approved, not paid yet: all of the net is salary due, payslip by payslip.
+            ->assertJsonPath('data.summary.paid', '0.00')->assertJsonPath('data.summary.due', '37676.18')
+            ->assertJsonCount(2, 'data.sections.2.rows')->assertJsonPath('data.sections.2.totals.due', '37676.18');
         $this->getJson("/api/nit/hr/reports/advances?{$range}", $headers)->assertOk()->assertJsonPath('data.summary.outstanding', '3000.00');
     }
 

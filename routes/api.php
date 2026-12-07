@@ -104,7 +104,7 @@ if (config('hr.api.enabled') ?? Nit::config('api.enabled', false)) {
             Route::post('payrolls', [PayrollController::class, 'store'])->name('payrolls.store');
             Route::get('payrolls/{payroll}', [PayrollController::class, 'show'])->whereUuid('payroll')->name('payrolls.show');
             Route::delete('payrolls/{payroll}', [PayrollController::class, 'destroy'])->whereUuid('payroll')->name('payrolls.destroy');
-            foreach (['process' => 'process', 'approve' => 'approve', 'pay' => 'pay', 'reverse-payment' => 'reversePayment', 'reverse' => 'reverse'] as $path => $action) {
+            foreach (['process' => 'process', 'approve' => 'approve', 'pay' => 'pay', 'payslip-payments' => 'payPayslip', 'reverse-payslip-payment' => 'reversePayslipPayment', 'reverse-payment' => 'reversePayment', 'reverse' => 'reverse'] as $path => $action) {
                 Route::post("payrolls/{payroll}/{$path}", [PayrollController::class, $action])->whereUuid('payroll')->name("payrolls.{$path}");
             }
             Route::get('payrolls/{payroll}/payslips/{item}', [PayrollController::class, 'payslip'])->whereUuid('payroll')->whereNumber('item')->name('payrolls.payslip');

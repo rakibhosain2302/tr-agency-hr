@@ -4,6 +4,7 @@ namespace Nit\AgraniHr\Reports;
 
 use Illuminate\Database\Query\Builder;
 use Illuminate\Support\Facades\DB;
+use Nit\AgraniHr\Models\Payroll;
 use Nit\AgraniHr\Support\Money;
 
 /**
@@ -85,7 +86,10 @@ final class HrReportService
         return $report->summarize(['applications' => count($list), 'approved_days' => Money::round(array_sum(array_map(fn ($r) => (float) $r['days'], $approved)), 1)]);
     }
 
-    /** Payrolls of the period (or of the dates) with their totals, and the earnings and deductions by component. */
+    /**
+     * Payrolls of the period (or of the dates) with their totals, what was paid of them and what is still due, the
+     * earnings and deductions by component, and the payslips still owed something (salary due), employee by employee.
+     */
     public function payroll(HrReportFilters $f): HrReport
     {
         $report = new HrReport('payroll', __('Payroll'), $f->toArray());
@@ -95,11 +99,17 @@ final class HrReportService
             ->when($f->status, fn ($q, $status) => $q->where('p.status', $status), fn ($q) => $q->where('p.status', '<>', 'reversed'));
 
         $payrolls = $base()->orderBy('pp.start_date')->orderBy('p.payroll_no')
-            ->selectRaw('p.payroll_no, pp.name AS period, p.branch_id, p.status, p.employee_count AS employees, p.gross_total AS gross, p.deduction_total AS deductions, p.net_total AS net')
-            ->get()->map(fn ($r) => ['employees' => (int) $r->employees] + (array) $r)->all();
+            ->selectRaw('p.payroll_no, pp.name AS period, p.branch_id, p.status, p.employee_count AS employees, p.gross_total AS gross, p.deduction_total AS deductions, p.net_total AS net,
+                (SELECT COALESCE(SUM(pi.paid_amount), 0) FROM hr_payroll_items AS pi WHERE pi.payroll_id = p.id) AS paid')
+            ->get()->map(function ($r): array {
+                $paid = Money::round($r->paid);
+
+                return ['employees' => (int) $r->employees, 'paid' => $paid,
+                    'due' => in_array($r->status, Payroll::postedStatuses(), true) ? Money::sub($r->net, $paid) : '0.00'] + (array) $r;
+            })->all();
         $total = fn (string $c) => Money::add(...array_column($payrolls, $c));
-        $report->section(__('Payrolls'), ['payroll_no' => __('Payroll'), 'period' => __('Period'), 'branch_id' => __('Branch'), 'status' => __('Status'), 'employees' => __('Employees'), 'gross' => __('Gross'), 'deductions' => __('Deductions'), 'net' => __('Net')], $payrolls,
-            ['payroll_no' => __('Total'), 'period' => '', 'branch_id' => '', 'status' => '', 'employees' => array_sum(array_column($payrolls, 'employees')), 'gross' => $total('gross'), 'deductions' => $total('deductions'), 'net' => $total('net')]);
+        $report->section(__('Payrolls'), ['payroll_no' => __('Payroll'), 'period' => __('Period'), 'branch_id' => __('Branch'), 'status' => __('Status'), 'employees' => __('Employees'), 'gross' => __('Gross'), 'deductions' => __('Deductions'), 'net' => __('Net'), 'paid' => __('Paid'), 'due' => __('Due')], $payrolls,
+            ['payroll_no' => __('Total'), 'period' => '', 'branch_id' => '', 'status' => '', 'employees' => array_sum(array_column($payrolls, 'employees')), 'gross' => $total('gross'), 'deductions' => $total('deductions'), 'net' => $total('net'), 'paid' => $total('paid'), 'due' => $total('due')]);
 
         $components = $base()->join('hr_payroll_items as i', 'i.payroll_id', '=', 'p.id')->join('hr_payroll_item_lines as l', 'l.payroll_item_id', '=', 'i.id')
             ->groupBy('l.kind', 'l.code', 'l.name')->orderBy('l.kind', 'desc')->orderBy('l.code')
@@ -107,7 +117,16 @@ final class HrReportService
             ->map(fn ($r) => ['kind' => $r->kind, 'code' => $r->code, 'name' => $r->name, 'amount' => Money::round($r->amount)])->all();
         $report->section(__('By component'), ['kind' => __('Kind'), 'code' => __('Code'), 'name' => __('Component'), 'amount' => __('Amount')], $components);
 
-        return $report->summarize(['payrolls' => count($payrolls), 'gross' => $total('gross'), 'deductions' => $total('deductions'), 'net' => $total('net')]);
+        // Salary due: each payslip of an approved or partly paid payroll that is not paid in full.
+        $owed = $base()->whereIn('p.status', [Payroll::APPROVED, Payroll::PARTLY_PAID])
+            ->join('hr_payroll_items as i', 'i.payroll_id', '=', 'p.id')->join('hr_employees as e', 'e.id', '=', 'i.employee_id')
+            ->whereColumn('i.paid_amount', '<', 'i.net')->orderBy('pp.start_date')->orderBy('e.employee_code')
+            ->selectRaw("i.payslip_no, pp.name AS period, e.employee_code AS code, TRIM(CONCAT(e.first_name, ' ', COALESCE(e.last_name, ''))) AS name, i.net, i.paid_amount AS paid")
+            ->get()->map(fn ($r) => ['net' => Money::round($r->net), 'paid' => Money::round($r->paid), 'due' => Money::sub($r->net, $r->paid)] + (array) $r)->all();
+        $report->section(__('Salary due'), ['payslip_no' => __('Payslip'), 'period' => __('Period'), 'code' => __('Code'), 'name' => __('Name'), 'net' => __('Net'), 'paid' => __('Paid'), 'due' => __('Due')], $owed,
+            ['payslip_no' => __('Total'), 'period' => '', 'code' => '', 'name' => '', 'net' => Money::add(...array_column($owed, 'net')), 'paid' => Money::add(...array_column($owed, 'paid')), 'due' => Money::add(...array_column($owed, 'due'))]);
+
+        return $report->summarize(['payrolls' => count($payrolls), 'gross' => $total('gross'), 'deductions' => $total('deductions'), 'net' => $total('net'), 'paid' => $total('paid'), 'due' => $total('due')]);
     }
 
     /** Advances by status with what was recovered and what is still owed. */

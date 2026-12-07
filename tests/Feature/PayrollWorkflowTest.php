@@ -10,11 +10,13 @@ use Nit\AgraniHr\Models\AdvanceSettlement;
 use Nit\AgraniHr\Models\Attendance;
 use Nit\AgraniHr\Models\EmployeeAdvance;
 use Nit\AgraniHr\Models\Payroll;
+use Nit\AgraniHr\Models\PayrollPayment;
 use Nit\AgraniHr\Models\PayrollPeriod;
 use Nit\AgraniHr\Services\AttendanceService;
 use Nit\AgraniHr\Services\EmployeeAdvanceService;
 use Nit\AgraniHr\Services\PayrollService;
 use Nit\AgraniHr\Services\SalaryStructureService;
+use Nit\AgraniHr\Support\Money;
 use Nit\AgraniHr\Support\NullHrAccounting;
 use Nit\AgraniHr\Tests\Fixtures\RecordingHrAccounting;
 use Nit\AgraniHr\Tests\TestCase;
@@ -138,6 +140,58 @@ class PayrollWorkflowTest extends TestCase
         $again = $this->payroll()->pay($back, '2026-08-02', 'BANK');
         $this->assertNotSame($first, $again->payment_accounting_reference);
         $this->assertSame("hr.payrolls.{$payroll->id}.payment.2", $this->books->postings[$again->payment_accounting_reference]->sourceKey);
+    }
+
+    public function test_a_payslip_is_paid_in_part_and_the_rest_later(): void
+    {
+        $payroll = $this->payroll()->approve($this->processed());
+        $rahim = $payroll->items()->whereHas('employee', fn ($q) => $q->withoutGlobalScopes()->where('first_name', 'Rahim'))->sole();
+        $karim = $payroll->items()->whereKeyNot($rahim->id)->sole();
+
+        $this->assertRefused('invalid_amount', fn () => $this->payroll()->payPayslip($payroll, $rahim->id, '0', '2026-08-01', 'CASH'));
+        $this->assertRefused('more_than_due', fn () => $this->payroll()->payPayslip($payroll, $rahim->id, Money::add($rahim->net, '1'), '2026-08-01', 'CASH'));
+
+        // Half of Rahim's pay: the payroll is partly paid and the rest is still owed.
+        $half = $this->payroll()->payPayslip($payroll, $rahim->id, '10000', '2026-08-01', 'CASH', 'Half now');
+        $this->assertSame(Payroll::PARTLY_PAID, $half->status);
+        $this->assertSame(['10000.00', Money::sub($rahim->net, '10000')], [$rahim->fresh()->paid_amount, $rahim->fresh()->due()]);
+        $this->assertSame([
+            'salary_payable' => ['debit' => '10000.00', 'credit' => '0.00'],
+            'settlement' => ['debit' => '0.00', 'credit' => '10000.00'],
+        ], $this->books->sides($half->payment_accounting_reference));
+        $this->assertRefused('more_than_due', fn () => $this->payroll()->payPayslip($half, $rahim->id, $rahim->net, '2026-08-02', 'CASH'));
+
+        // "Pay all" pays what is left of every payslip, in one posting.
+        $paid = $this->payroll()->pay($half, '2026-08-10', 'BANK');
+        $this->assertSame(Payroll::PAID, $paid->status);
+        $this->assertSame('33250.00', $this->books->sides($paid->payment_accounting_reference)['settlement']['credit']);
+        $this->assertSame(['0.00', '0.00'], [$rahim->fresh()->due(), $karim->fresh()->due()]);
+        $this->assertSame(3, PayrollPayment::query()->count());
+
+        // Undoing the first payment owes it again; the payroll is partly paid once more.
+        $first = PayrollPayment::query()->where('batch', 'payment.1')->sole();
+        $back = $this->payroll()->reversePayslipPayment($paid, $first->id, '2026-08-11', 'Paid in cash by mistake');
+        $this->assertSame(Payroll::PARTLY_PAID, $back->status);
+        $this->assertSame('10000.00', $rahim->fresh()->due());
+        $this->assertSame('REV-'.$first->accounting_reference, $this->books->reversals[$first->accounting_reference]['reference']);
+        $this->assertRefused('unknown_payment', fn () => $this->payroll()->reversePayslipPayment($back, $first->id));
+
+        // Reversing the payroll undoes what is still paid.
+        $this->payroll()->reverse($back, '2026-08-12', 'Wrong month');
+        $this->assertSame(0, PayrollPayment::query()->live()->count());
+        $this->assertSame(['0.00', '0.00'], [$rahim->fresh()->paid_amount, $karim->fresh()->paid_amount]);
+    }
+
+    public function test_undoing_one_payment_of_a_pay_all_undoes_the_whole_batch(): void
+    {
+        $payroll = $this->payroll()->pay($this->payroll()->approve($this->processed()), '2026-08-01', 'CASH');
+        $one = PayrollPayment::query()->orderBy('id')->first();
+
+        $back = $this->payroll()->reversePayslipPayment($payroll, $one->id, '2026-08-02', 'Wrong account');
+
+        $this->assertSame(Payroll::APPROVED, $back->status);
+        $this->assertSame(0, PayrollPayment::query()->live()->count());
+        $this->assertNull($back->payment_accounting_reference);
     }
 
     public function test_reversing_a_paid_payroll_reverses_both_postings_and_gives_advances_back(): void

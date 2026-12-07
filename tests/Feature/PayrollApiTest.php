@@ -47,8 +47,15 @@ class PayrollApiTest extends TestCase
 
         $this->postJson("/api/nit/hr/payrolls/{$uuid}/approve", [], $manager)->assertOk()->assertJsonPath('data.status', 'approved')->assertJsonPath('data.accounting_reference', 'JE-1');
         $this->postJson("/api/nit/hr/payrolls/{$uuid}/approve", [], $manager)->assertUnprocessable()->assertJsonPath('reason', 'invalid_status');
+        // Half of the payslip first: the payroll is partly paid and owes the rest.
+        $slip = $this->getJson("/api/nit/hr/payrolls/{$uuid}", $clerk)->json('data.payslips.0.id');
+        $this->postJson("/api/nit/hr/payrolls/{$uuid}/payslip-payments", ['payroll_item_id' => $slip, 'amount' => '40000', 'payment_date' => '2026-08-01', 'settlement_account' => 'CASH'], $manager)
+            ->assertUnprocessable()->assertJsonPath('reason', 'more_than_due');
+        $this->postJson("/api/nit/hr/payrolls/{$uuid}/payslip-payments", ['payroll_item_id' => $slip, 'amount' => '15000', 'payment_date' => '2026-08-01', 'settlement_account' => 'CASH'], $manager)
+            ->assertOk()->assertJsonPath('data.status', 'partly_paid')->assertJsonPath('data.paid_total', '15000.00')->assertJsonPath('data.due_total', '15000.00');
+        $this->getJson("/api/nit/hr/payrolls/{$uuid}", $clerk)->assertJsonPath('data.payslips.0.due', '15000.00')->assertJsonPath('data.payments.0.amount', '15000.00');
         $this->postJson("/api/nit/hr/payrolls/{$uuid}/pay", ['payment_date' => '2026-08-01', 'settlement_account' => 'BANK'], $manager)
-            ->assertOk()->assertJsonPath('data.status', 'paid')->assertJsonPath('data.payment.accounting_reference', 'JE-2');
+            ->assertOk()->assertJsonPath('data.status', 'paid')->assertJsonPath('data.payment.accounting_reference', 'JE-3')->assertJsonPath('data.due_total', '0.00');
 
         $payslip = $this->getJson("/api/nit/hr/payrolls/{$uuid}", $clerk)->assertOk()->assertJsonCount(1, 'data.payslips')->json('data.payslips.0');
         $this->assertSame(['30000.00', '0.00', '30000.00'], [$payslip['gross'], $payslip['total_deductions'], $payslip['net']]);
@@ -57,7 +64,7 @@ class PayrollApiTest extends TestCase
 
         $this->postJson("/api/nit/hr/payrolls/{$uuid}/reverse", [], $manager)->assertUnprocessable()->assertJsonValidationErrors(['reason']);
         $this->postJson("/api/nit/hr/payrolls/{$uuid}/reverse", ['reason' => 'Wrong salary', 'date' => '2026-08-03'], $manager)->assertOk()->assertJsonPath('data.status', 'reversed');
-        $this->assertCount(2, $this->books->reversals);
+        $this->assertCount(3, $this->books->reversals);
     }
 
     public function test_payrolls_are_seen_and_made_only_for_the_users_branches(): void
@@ -88,7 +95,7 @@ class PayrollApiTest extends TestCase
         auth()->logout();
 
         $this->getJson("/api/nit/hr/payrolls/{$draft->uuid}", $viewer)->assertOk();
-        foreach (['process', 'approve', 'pay', 'reverse-payment', 'reverse'] as $step) {
+        foreach (['process', 'approve', 'pay', 'payslip-payments', 'reverse-payslip-payment', 'reverse-payment', 'reverse'] as $step) {
             $this->postJson("/api/nit/hr/payrolls/{$draft->uuid}/{$step}", [], $viewer)->assertUnauthorized();
         }
         $this->deleteJson("/api/nit/hr/payrolls/{$draft->uuid}", [], $viewer)->assertUnauthorized();

@@ -27,7 +27,8 @@ use Nit\AgraniHr\Support\SequenceNumber;
 /**
  * Payroll of a branch for a period: draft (processed as often as needed) → approved (posted: salary expense
  * and deductions against salaries payable; advance recoveries settle the advances) → paid (posted: salaries
- * payable against cash / bank). A posted payroll is corrected by reversing it (its postings are reversed,
+ * payable against cash / bank). Salaries may be paid payslip by payslip, in part: the payroll is then partly
+ * paid until every payslip is paid in full, and what a payslip still owes stays in salaries payable. A posted payroll is corrected by reversing it (its postings are reversed,
  * advance recoveries given back) and processing a new one for the period.
  *
  * Posting goes through the HrAccounting connection, inside the same database transaction: if accounting
@@ -150,54 +151,80 @@ final class PayrollService
         });
     }
 
-    /** Pay the net salaries from a cash / bank account. */
+    /** Pay every payslip what it still owes, from a cash / bank account, in one posting. */
     public function pay(Payroll $payroll, \DateTimeInterface|string $date, string $settlementAccount, ?string $reference = null): Payroll
     {
         $day = Carbon::parse($date)->startOfDay();
 
         return DB::transaction(function () use ($payroll, $day, $settlementAccount, $reference): Payroll {
-            $payroll = $this->locked($payroll, [Payroll::APPROVED]);
-            $period = $payroll->period()->firstOrFail();
-            if (! $this->accounting->settlementAccountExists($settlementAccount, $payroll->branch_id)) {
-                throw HrException::invalid(__('Unknown cash or bank account :code.', ['code' => $settlementAccount]), 'invalid_settlement_account');
+            $payroll = $this->locked($payroll, [Payroll::APPROVED, Payroll::PARTLY_PAID]);
+            $this->ensurePayable($payroll, $day, $settlementAccount);
+            $owed = [];
+            foreach ($payroll->items()->lockForUpdate()->get() as $item) {
+                if (Money::isPositive($item->due())) {
+                    $owed[$item->id] = $item->due();
+                }
             }
-            if ($day->lt($period->start_date)) {
-                throw HrException::invalid(__('Salaries are paid after the period starts.'), 'invalid_date');
+
+            return $this->recordPayments($payroll, $owed, $day, $settlementAccount, $reference);
+        });
+    }
+
+    /**
+     * Pay one payslip, all it still owes or part of it; the rest stays owed and can be paid later.
+     *
+     * @throws HrException with reason invalid_status, unknown_payslip, invalid_amount, more_than_due, invalid_settlement_account or invalid_date
+     */
+    public function payPayslip(Payroll $payroll, int $itemId, string $amount, \DateTimeInterface|string $date, string $settlementAccount, ?string $reference = null): Payroll
+    {
+        $day = Carbon::parse($date)->startOfDay();
+
+        return DB::transaction(function () use ($payroll, $itemId, $amount, $day, $settlementAccount, $reference): Payroll {
+            $payroll = $this->locked($payroll, [Payroll::APPROVED, Payroll::PARTLY_PAID]);
+            $item = $payroll->items()->whereKey($itemId)->lockForUpdate()->first()
+                ?? throw HrException::invalid(__('The payslip is not in this payroll.'), 'unknown_payslip');
+            $amount = Money::round($amount);
+            if (! Money::isPositive($amount)) {
+                throw HrException::invalid(__('Pay more than zero.'), 'invalid_amount');
             }
+            if (Money::compare($amount, $item->due()) > 0) {
+                throw HrException::invalid(__(':no owes :due; pay that or less.', ['no' => $item->payslip_no, 'due' => $item->due()]), 'more_than_due');
+            }
+            $this->ensurePayable($payroll, $day, $settlementAccount);
 
-            $attempt = $payroll->payment_count + 1;
-            $posting = Money::isPositive($payroll->net_total) ? $this->accounting->post(Posting::for($payroll, "payment.{$attempt}", $payroll->branch_id, $day, [
-                PostingLine::debit(PostingLine::SALARY_PAYABLE, Money::round($payroll->net_total), __('Salaries :no', ['no' => $payroll->payroll_no])),
-                PostingLine::credit(PostingLine::SETTLEMENT, Money::round($payroll->net_total), __('Salaries :no', ['no' => $payroll->payroll_no]), $settlementAccount),
-            ], __('Salary payment :no (:period)', ['no' => $payroll->payroll_no, 'period' => $period->name]), $reference ?? $payroll->payroll_no)) : null;
+            return $this->recordPayments($payroll, [$item->id => $amount], $day, $settlementAccount, $reference);
+        });
+    }
 
-            $payroll->forceFill([
-                'status' => Payroll::PAID,
-                'payment_date' => $day->toDateString(),
-                'settlement_account' => $settlementAccount,
-                'payment_reference' => $reference,
-                'payment_accounting_reference' => $posting,
-                'payment_count' => $attempt,
-                'paid_by' => auth()->id(),
-                'paid_at' => now(),
-            ])->save();
+    /** Undo every payment (wrong account or date): the payroll is approved again and can be paid again. */
+    public function reversePayment(Payroll $payroll, \DateTimeInterface|string|null $date = null, ?string $reason = null): Payroll
+    {
+        return DB::transaction(function () use ($payroll, $date, $reason): Payroll {
+            $payroll = $this->locked($payroll, [Payroll::PAID, Payroll::PARTLY_PAID]);
+            $this->undoPayment($payroll, Carbon::parse($date ?? now())->toDateString(), $reason);
+            $payroll->save();
 
-            HrLog::write('hr_payroll.paid', "Paid payroll {$payroll->payroll_no} from {$settlementAccount}", $payroll, $payroll->branch_id, ['accounting_reference' => $posting]);
-            PayrollPaid::dispatch($payroll);
+            HrLog::write('hr_payroll.payment_reversed', "Reversed the payment of payroll {$payroll->payroll_no}", $payroll, $payroll->branch_id, ['reason' => $reason]);
 
             return $payroll;
         });
     }
 
-    /** Undo the payment (wrong account or date): the payroll is approved again and can be paid again. */
-    public function reversePayment(Payroll $payroll, \DateTimeInterface|string|null $date = null, ?string $reason = null): Payroll
+    /**
+     * Undo one payment, with the payments made with it (its batch: a "Pay all" pays every payslip in one
+     * posting); what they paid is owed again.
+     */
+    public function reversePayslipPayment(Payroll $payroll, int $paymentId, \DateTimeInterface|string|null $date = null, ?string $reason = null): Payroll
     {
-        return DB::transaction(function () use ($payroll, $date, $reason): Payroll {
-            $payroll = $this->locked($payroll, [Payroll::PAID]);
-            $this->undoPayment($payroll, Carbon::parse($date ?? now())->toDateString(), $reason);
+        return DB::transaction(function () use ($payroll, $paymentId, $date, $reason): Payroll {
+            $payroll = $this->locked($payroll, [Payroll::PAID, Payroll::PARTLY_PAID]);
+            $payment = $payroll->payments()->live()->whereKey($paymentId)->first()
+                ?? throw HrException::invalid(__('The payment is not a live payment of this payroll.'), 'unknown_payment');
+            $this->undoBatch($payroll, $payment->batch, Carbon::parse($date ?? now())->toDateString(), $reason);
+            $this->settleStatus($payroll);
             $payroll->save();
 
-            HrLog::write('hr_payroll.payment_reversed', "Reversed the payment of payroll {$payroll->payroll_no}", $payroll, $payroll->branch_id, ['reason' => $reason]);
+            HrLog::write('hr_payroll.payment_reversed', "Reversed payment {$payment->batch} of payroll {$payroll->payroll_no}", $payroll, $payroll->branch_id, ['reason' => $reason]);
 
             return $payroll;
         });
@@ -210,10 +237,10 @@ final class PayrollService
     public function reverse(Payroll $payroll, \DateTimeInterface|string|null $date = null, ?string $reason = null): Payroll
     {
         return DB::transaction(function () use ($payroll, $date, $reason): Payroll {
-            $payroll = $this->locked($payroll, [Payroll::APPROVED, Payroll::PAID]);
+            $payroll = $this->locked($payroll, Payroll::postedStatuses());
             $day = Carbon::parse($date ?? now())->toDateString();
 
-            if ($payroll->status === Payroll::PAID) {
+            if ($payroll->status !== Payroll::APPROVED) {
                 $this->undoPayment($payroll, $day, $reason);
             }
             $reversal = $payroll->accounting_reference !== null
@@ -312,10 +339,101 @@ final class PayrollService
         }
     }
 
+    private function ensurePayable(Payroll $payroll, Carbon $day, string $settlementAccount): void
+    {
+        if (! $this->accounting->settlementAccountExists($settlementAccount, $payroll->branch_id)) {
+            throw HrException::invalid(__('Unknown cash or bank account :code.', ['code' => $settlementAccount]), 'invalid_settlement_account');
+        }
+        if ($day->lt($payroll->period()->firstOrFail()->start_date)) {
+            throw HrException::invalid(__('Salaries are paid after the period starts.'), 'invalid_date');
+        }
+    }
+
+    /**
+     * Pays the payslips the amounts given (item id => amount), in one posting: salaries payable against the
+     * cash / bank account. The payroll is paid once nothing is owed, partly paid before.
+     *
+     * @param  array<int, string>  $amounts
+     */
+    private function recordPayments(Payroll $payroll, array $amounts, Carbon $day, string $settlementAccount, ?string $reference): Payroll
+    {
+        $attempt = $payroll->payment_count + 1;
+        $batch = "payment.{$attempt}";
+        $total = Money::add(...array_values($amounts));
+        $period = $payroll->period()->firstOrFail();
+        $posting = Money::isPositive($total) ? $this->accounting->post(Posting::for($payroll, $batch, $payroll->branch_id, $day, [
+            PostingLine::debit(PostingLine::SALARY_PAYABLE, $total, __('Salaries :no', ['no' => $payroll->payroll_no])),
+            PostingLine::credit(PostingLine::SETTLEMENT, $total, __('Salaries :no', ['no' => $payroll->payroll_no]), $settlementAccount),
+        ], __('Salary payment :no (:period)', ['no' => $payroll->payroll_no, 'period' => $period->name]), $reference ?? $payroll->payroll_no)) : null;
+
+        foreach ($amounts as $itemId => $amount) {
+            $item = $payroll->items()->whereKey($itemId)->firstOrFail();
+            $payroll->payments()->create([
+                'payroll_item_id' => $item->id, 'employee_id' => $item->employee_id, 'branch_id' => $payroll->branch_id,
+                'batch' => $batch, 'amount' => $amount, 'payment_date' => $day->toDateString(), 'settlement_account' => $settlementAccount,
+                'reference' => $reference, 'accounting_reference' => $posting, 'paid_by' => auth()->id(),
+            ]);
+            $item->forceFill(['paid_amount' => Money::add($item->paid_amount, $amount)])->save();
+        }
+
+        $payroll->forceFill([
+            'payment_date' => $day->toDateString(),
+            'settlement_account' => $settlementAccount,
+            'payment_reference' => $reference,
+            'payment_accounting_reference' => $posting ?? $payroll->payment_accounting_reference,
+            'payment_count' => $attempt,
+            'paid_by' => auth()->id(),
+        ]);
+        $this->settleStatus($payroll);
+        $payroll->save();
+
+        HrLog::write('hr_payroll.paid', "Paid {$total} of payroll {$payroll->payroll_no} from {$settlementAccount}", $payroll, $payroll->branch_id, ['accounting_reference' => $posting, 'batch' => $batch]);
+        if ($payroll->status === Payroll::PAID) {
+            PayrollPaid::dispatch($payroll);
+        }
+
+        return $payroll;
+    }
+
+    /** Paid once no payslip owes anything; partly paid while some is paid; approved when nothing is. */
+    private function settleStatus(Payroll $payroll): void
+    {
+        $items = $payroll->items()->get();
+        $owed = $items->contains(fn (PayrollItem $item): bool => Money::isPositive($item->due()));
+        $paidSome = $payroll->payments()->live()->exists();
+        $status = ! $owed ? Payroll::PAID : ($paidSome ? Payroll::PARTLY_PAID : Payroll::APPROVED);
+
+        $payroll->forceFill(['status' => $status, 'paid_at' => $status === Payroll::PAID ? now() : null]);
+        if ($status === Payroll::APPROVED) {
+            $payroll->forceFill(['payment_date' => null, 'settlement_account' => null, 'payment_reference' => null, 'payment_accounting_reference' => null, 'paid_by' => null]);
+        }
+    }
+
+    /** Undoes the live payments of a batch: their posting is reversed and the payslips owe them again. */
+    private function undoBatch(Payroll $payroll, string $batch, string $date, ?string $reason): void
+    {
+        $payments = $payroll->payments()->live()->where('batch', $batch)->lockForUpdate()->get();
+        $posting = $payments->first()?->accounting_reference;
+        $reversal = $posting !== null
+            ? $this->accounting->reverse($posting, $date, __('Reversal of salary payment :no', ['no' => $payroll->payroll_no]).($reason ? " — {$reason}" : ''))
+            : null;
+        foreach ($payments as $payment) {
+            $item = PayrollItem::query()->whereKey($payment->payroll_item_id)->lockForUpdate()->firstOrFail();
+            $item->forceFill(['paid_amount' => Money::sub($item->paid_amount, $payment->amount)])->save();
+            $payment->forceFill(['reversed_at' => now(), 'reversed_by' => auth()->id(), 'reversal_reason' => $reason, 'reversal_accounting_reference' => $reversal])->save();
+        }
+    }
+
     private function undoPayment(Payroll $payroll, string $date, ?string $reason): void
     {
-        if ($payroll->payment_accounting_reference !== null) {
+        $batches = $payroll->payments()->live()->distinct()->pluck('batch');
+        if ($batches->isEmpty() && $payroll->payment_accounting_reference !== null) {
+            // Paid before payments were kept payslip by payslip: its one posting.
             $this->accounting->reverse($payroll->payment_accounting_reference, $date, __('Reversal of salary payment :no', ['no' => $payroll->payroll_no]).($reason ? " — {$reason}" : ''));
+            $payroll->items()->update(['paid_amount' => 0]);
+        }
+        foreach ($batches as $batch) {
+            $this->undoBatch($payroll, $batch, $date, $reason);
         }
         $payroll->forceFill(['status' => Payroll::APPROVED, 'payment_date' => null, 'settlement_account' => null, 'payment_reference' => null, 'payment_accounting_reference' => null, 'paid_by' => null, 'paid_at' => null]);
     }

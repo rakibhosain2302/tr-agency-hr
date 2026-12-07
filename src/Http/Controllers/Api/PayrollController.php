@@ -9,8 +9,10 @@ use Illuminate\Routing\Controller;
 use Illuminate\Validation\Rule;
 use Nit\AgraniHr\Models\Payroll;
 use Nit\AgraniHr\Models\PayrollItem;
+use Nit\AgraniHr\Models\PayrollPayment;
 use Nit\AgraniHr\Models\PayrollPeriod;
 use Nit\AgraniHr\Services\PayrollService;
+use Nit\AgraniHr\Support\Money;
 use Nit\Master\Attributes\Permission;
 use Nit\Master\Support\Branches;
 use Nit\Master\Support\Pdf;
@@ -25,7 +27,7 @@ class PayrollController extends Controller
     #[Permission('hr_payroll_view', 'View payrolls and payslips')]
     public function index(Request $request): JsonResponse
     {
-        $request->validate(['payroll_period_id' => ['nullable', 'integer'], 'status' => ['nullable', Rule::in([Payroll::DRAFT, Payroll::APPROVED, Payroll::PAID, Payroll::REVERSED])]]);
+        $request->validate(['payroll_period_id' => ['nullable', 'integer'], 'status' => ['nullable', Rule::in([Payroll::DRAFT, Payroll::APPROVED, Payroll::PARTLY_PAID, Payroll::PAID, Payroll::REVERSED])]]);
 
         return response()->json(['data' => Payroll::query()->with('period')
             ->when($request->integer('payroll_period_id'), fn ($q, $id) => $q->where('payroll_period_id', $id))
@@ -36,9 +38,12 @@ class PayrollController extends Controller
     #[Permission('hr_payroll_view', 'View payrolls and payslips')]
     public function show(Payroll $payroll): JsonResponse
     {
-        $payroll->load(['period', 'items.employee' => fn ($q) => $q->withoutGlobalScopes(), 'items.lines']);
+        $payroll->load(['period', 'items.employee' => fn ($q) => $q->withoutGlobalScopes(), 'items.lines', 'payments.item', 'payments.employee' => fn ($q) => $q->withoutGlobalScopes()]);
 
-        return response()->json(['data' => $this->present($payroll) + ['payslips' => $payroll->items->map(fn (PayrollItem $item) => $this->payslipData($item))->all()]]);
+        return response()->json(['data' => $this->present($payroll) + [
+            'payslips' => $payroll->items->map(fn (PayrollItem $item) => $this->payslipData($item))->all(),
+            'payments' => $payroll->payments->map(fn (PayrollPayment $payment) => $this->paymentData($payment))->all(),
+        ]]);
     }
 
     #[Permission('hr_payroll_process', 'Create, process and delete draft payrolls')]
@@ -91,6 +96,32 @@ class PayrollController extends Controller
         return response()->json(['data' => $this->present($this->payrolls->pay($payroll, $data['payment_date'], $data['settlement_account'], $data['reference'] ?? null)->load('period'))]);
     }
 
+    /** Pay one payslip, in full or in part; the rest stays owed. */
+    #[Permission('hr_payroll_pay', 'Pay salaries and undo payments')]
+    public function payPayslip(Request $request, Payroll $payroll): JsonResponse
+    {
+        $data = $request->validate([
+            'payroll_item_id' => ['required', 'integer', Rule::exists('hr_payroll_items', 'id')->where('payroll_id', $payroll->id)],
+            'amount' => ['required', 'numeric', 'gt:0', 'decimal:0,2', 'max:9999999999999999'],
+            'payment_date' => ['required', 'date'],
+            'settlement_account' => ['required', 'string', 'max:30'],
+            'reference' => ['nullable', 'string', 'max:100'],
+        ]);
+
+        return response()->json(['data' => $this->present($this->payrolls->payPayslip($payroll, (int) $data['payroll_item_id'], (string) $data['amount'], $data['payment_date'], $data['settlement_account'], $data['reference'] ?? null)->load('period'))]);
+    }
+
+    /** Undo one payment and those made with it (a "Pay all" is one payment of every payslip). */
+    #[Permission('hr_payroll_pay', 'Pay salaries and undo payments')]
+    public function reversePayslipPayment(Request $request, Payroll $payroll): JsonResponse
+    {
+        $data = $request->validate([
+            'payment_id' => ['required', 'integer', Rule::exists('hr_payroll_payments', 'id')->where('payroll_id', $payroll->id)->whereNull('reversed_at')],
+        ] + $this->reversalRules());
+
+        return response()->json(['data' => $this->present($this->payrolls->reversePayslipPayment($payroll, (int) $data['payment_id'], $data['date'] ?? null, $data['reason'])->load('period'))]);
+    }
+
     #[Permission('hr_payroll_pay', 'Pay salaries and undo payments')]
     public function reversePayment(Request $request, Payroll $payroll): JsonResponse
     {
@@ -124,7 +155,13 @@ class PayrollController extends Controller
     /** @return array{date?: string, reason: string} */
     private function reversal(Request $request): array
     {
-        return $request->validate(['date' => ['nullable', 'date'], 'reason' => ['required', 'string', 'max:500']]);
+        return $request->validate($this->reversalRules());
+    }
+
+    /** @return array<string, list<string>> */
+    private function reversalRules(): array
+    {
+        return ['date' => ['nullable', 'date'], 'reason' => ['required', 'string', 'max:500']];
     }
 
     /** @return array<string, mixed> */
@@ -146,7 +183,10 @@ class PayrollController extends Controller
             'approved_by' => $p->approved_by,
             'approved_at' => $p->approved_at?->toIso8601String(),
             'accounting_reference' => $p->accounting_reference,
-            'payment' => $p->status === Payroll::PAID ? ['date' => $p->payment_date?->toDateString(), 'settlement_account' => $p->settlement_account, 'reference' => $p->payment_reference, 'accounting_reference' => $p->payment_accounting_reference] : null,
+            // What has been paid of the net and what is still owed (paid payslip by payslip, in part or in full).
+            'paid_total' => $paid = Money::add(...$p->items()->pluck('paid_amount')->all()),
+            'due_total' => $p->isPosted() ? Money::sub($p->net_total, $paid) : '0.00',
+            'payment' => in_array($p->status, [Payroll::PARTLY_PAID, Payroll::PAID], true) ? ['date' => $p->payment_date?->toDateString(), 'settlement_account' => $p->settlement_account, 'reference' => $p->payment_reference, 'accounting_reference' => $p->payment_accounting_reference] : null,
             'reversed_at' => $p->reversed_at?->toIso8601String(),
             'reversal_reason' => $p->reversal_reason,
             'reversal_accounting_reference' => $p->reversal_accounting_reference,
@@ -173,6 +213,28 @@ class PayrollController extends Controller
             'gross' => $item->gross,
             'total_deductions' => $item->deductions,
             'net' => $item->net,
+            'paid' => $item->paid_amount ?? '0.00',
+            'due' => $item->due(),
+        ];
+    }
+
+    /** @return array<string, mixed> */
+    private function paymentData(PayrollPayment $payment): array
+    {
+        return [
+            'id' => $payment->id,
+            'batch' => $payment->batch,
+            'payroll_item_id' => $payment->payroll_item_id,
+            'payslip_no' => $payment->item?->payslip_no,
+            'employee' => ['id' => $payment->employee?->uuid, 'employee_code' => $payment->employee?->employee_code, 'name' => $payment->employee?->fullName()],
+            'amount' => $payment->amount,
+            'payment_date' => $payment->payment_date->toDateString(),
+            'settlement_account' => $payment->settlement_account,
+            'reference' => $payment->reference,
+            'accounting_reference' => $payment->accounting_reference,
+            'reversed_at' => $payment->reversed_at?->toIso8601String(),
+            'reversal_reason' => $payment->reversal_reason,
+            'reversal_accounting_reference' => $payment->reversal_accounting_reference,
         ];
     }
 }

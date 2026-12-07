@@ -36,6 +36,9 @@ class Payroll extends Model
 
     public const APPROVED = 'approved';
 
+    /** Approved, and some of the salaries paid (PayrollService::payPayslip). */
+    public const PARTLY_PAID = 'partly_paid';
+
     public const PAID = 'paid';
 
     public const REVERSED = 'reversed';
@@ -89,10 +92,21 @@ class Payroll extends Model
         return $this->hasMany(PayrollItem::class, 'payroll_id');
     }
 
-    /** Approved or paid: posted to accounting and counting for the employees. */
+    public function payments(): HasMany
+    {
+        return $this->hasMany(PayrollPayment::class, 'payroll_id')->orderBy('payment_date')->orderBy('id');
+    }
+
+    /** @return list<string> the statuses of a payroll posted to accounting: approved, paid in part or in full */
+    public static function postedStatuses(): array
+    {
+        return [self::APPROVED, self::PARTLY_PAID, self::PAID];
+    }
+
+    /** Approved or paid (in part or in full): posted to accounting and counting for the employees. */
     public function isPosted(): bool
     {
-        return in_array($this->status, [self::APPROVED, self::PAID], true);
+        return in_array($this->status, self::postedStatuses(), true);
     }
 
     public function activityName(): string
