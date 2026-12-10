@@ -15,7 +15,7 @@ return new class extends Migration
     public function up(): void
     {
         $checks = in_array(DB::getDriverName(), ['mysql', 'mariadb'], true);
-        if ($checks) {
+        if ($checks && self::hasCheck('hr_payrolls', 'hr_payrolls_status_check')) {
             DB::statement('ALTER TABLE hr_payrolls DROP CONSTRAINT hr_payrolls_status_check');
         }
         Schema::table('hr_payrolls', function (Blueprint $table) {
@@ -83,8 +83,11 @@ return new class extends Migration
     {
         $checks = in_array(DB::getDriverName(), ['mysql', 'mariadb'], true);
         if ($checks) {
-            DB::statement('ALTER TABLE hr_payrolls DROP CONSTRAINT hr_payrolls_status_check');
-            DB::statement('ALTER TABLE hr_payroll_items DROP CONSTRAINT hr_payroll_items_paid_check');
+            foreach (['hr_payrolls' => 'hr_payrolls_status_check', 'hr_payroll_items' => 'hr_payroll_items_paid_check'] as $table => $name) {
+                if (self::hasCheck($table, $name)) {
+                    DB::statement("ALTER TABLE {$table} DROP CONSTRAINT {$name}");
+                }
+            }
         }
         // A payroll paid in part goes back to approved: its payments are dropped with the table.
         DB::table('hr_payrolls')->where('status', 'partly_paid')->update(['status' => 'approved']);
@@ -98,5 +101,18 @@ return new class extends Migration
         if ($checks) {
             DB::statement("ALTER TABLE hr_payrolls ADD CONSTRAINT hr_payrolls_status_check CHECK (status IN ('draft','approved','paid','reversed'))");
         }
+    }
+
+    /**
+     * Whether a CHECK constraint is there: MySQL before 8.0.16 reads CHECK and drops it, so an older
+     * server never kept the one the payroll tables were made with.
+     */
+    private static function hasCheck(string $table, string $name): bool
+    {
+        return DB::table('information_schema.TABLE_CONSTRAINTS')
+            ->where('CONSTRAINT_SCHEMA', DB::getDatabaseName())
+            ->where('TABLE_NAME', $table)
+            ->where('CONSTRAINT_NAME', $name)
+            ->exists();
     }
 };
